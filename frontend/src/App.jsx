@@ -65,7 +65,8 @@ function AppContent() {
 
   const refreshUser = async () => {
     const token = localStorage.getItem('token');
-    if (!token) {
+    if (!token || token === 'null' || token === 'undefined') {
+      if (token) localStorage.removeItem('token');
       setUser(null);
       setLoading(false);
       return;

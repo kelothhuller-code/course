@@ -18,10 +18,19 @@ export default function GstReportTab() {
   const [loading, setLoading] = useState(true);
   const [activeSubTab, setActiveSubTab] = useState('overview'); // 'overview' | 'creditNotes' | 'b2b' | 'b2c' | 'sac' | 'settings'
   
-  // Date filters
-  const [filterPeriod, setFilterPeriod] = useState('all'); // 'all' | 'this_month' | 'last_month' | 'custom'
+  // Date filters & pagination
+  const nowInit = new Date();
+  const [filterPeriod, setFilterPeriod] = useState('all'); // 'all' | 'this_month' | 'last_month' | 'monthly' | 'yearly' | 'fy' | 'custom'
+  const [selectedMonth, setSelectedMonth] = useState(nowInit.getMonth() + 1);
+  const [selectedYear, setSelectedYear] = useState(nowInit.getFullYear());
+  const [selectedFy, setSelectedFy] = useState(() => {
+    const start = nowInit.getMonth() >= 3 ? nowInit.getFullYear() : nowInit.getFullYear() - 1;
+    return `${start}-${String(start + 1).slice(-2)}`;
+  });
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(20);
 
   // Settings form state
   const [settingsForm, setSettingsForm] = useState({
@@ -43,22 +52,38 @@ export default function GstReportTab() {
   const [processingRefund, setProcessingRefund] = useState(false);
   const [refundError, setRefundError] = useState('');
 
+  const buildFilterParams = useCallback((includePagination = true) => {
+    const params = {};
+    const now = new Date();
+    if (includePagination) {
+      params.page = page;
+      params.limit = limit;
+    }
+    if (filterPeriod === 'this_month') {
+      params.month = now.getMonth() + 1;
+      params.year = now.getFullYear();
+    } else if (filterPeriod === 'last_month') {
+      const lastM = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      params.month = lastM.getMonth() + 1;
+      params.year = lastM.getFullYear();
+    } else if (filterPeriod === 'monthly') {
+      params.month = selectedMonth;
+      params.year = selectedYear;
+    } else if (filterPeriod === 'yearly') {
+      params.year = selectedYear;
+    } else if (filterPeriod === 'fy' && selectedFy) {
+      params.fy = selectedFy;
+    } else if (filterPeriod === 'custom') {
+      if (startDate) params.startDate = startDate;
+      if (endDate) params.endDate = endDate;
+    }
+    return params;
+  }, [filterPeriod, selectedMonth, selectedYear, selectedFy, startDate, endDate, page, limit]);
+
   const fetchReport = useCallback(async () => {
     setLoading(true);
     try {
-      let params = {};
-      const now = new Date();
-      if (filterPeriod === 'this_month') {
-        params.month = now.getMonth() + 1;
-        params.year = now.getFullYear();
-      } else if (filterPeriod === 'last_month') {
-        const lastM = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        params.month = lastM.getMonth() + 1;
-        params.year = lastM.getFullYear();
-      } else if (filterPeriod === 'custom' && startDate && endDate) {
-        params.startDate = startDate;
-        params.endDate = endDate;
-      }
+      const params = buildFilterParams(true);
 
       const [reportData, configData] = await Promise.all([
         api.getGstReport(params),
@@ -72,7 +97,7 @@ export default function GstReportTab() {
         tradeName: configData.tradeName || 'WIDE VENTURES (WIDE TECH / BROFFY)',
         gstin: configData.gstin || '32FBEPK9712B1Z0',
         sellerState: configData.sellerState || 'Kerala',
-        registeredAddress: configData.registeredAddress || '8/7/a, Thettamala, Mananthavady Road, Wayanad, Kerala - 670731',
+        registeredAddress: configData.registeredAddress || 'Thettamala, Wayanad, Kerala - 670731',
         hsnSacCode: configData.hsnSacCode || '999249',
         gstRate: configData.gstRate || 18
       });
@@ -81,17 +106,16 @@ export default function GstReportTab() {
     } finally {
       setLoading(false);
     }
-  }, [filterPeriod, startDate, endDate]);
+  }, [buildFilterParams]);
 
   useEffect(() => {
     fetchReport();
   }, [fetchReport]);
 
   const handleExportCsv = () => {
-    let url = `${import.meta.env.VITE_API_URL || 'http://localhost:5000/api'}/admin/gst/report/export`;
-    if (startDate && endDate) {
-      url += `?startDate=${startDate}&endDate=${endDate}`;
-    }
+    const qs = new URLSearchParams(buildFilterParams(false)).toString();
+    const base = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5001/api' : '/api');
+    const url = `${base}/admin/gst/report/export${qs ? `?${qs}` : ''}`;
     const token = localStorage.getItem('token');
     
     fetch(url, {
@@ -183,7 +207,7 @@ export default function GstReportTab() {
           {/* Period Filter */}
           <select 
             value={filterPeriod}
-            onChange={(e) => setFilterPeriod(e.target.value)}
+            onChange={(e) => { setFilterPeriod(e.target.value); setPage(1); }}
             style={{
               padding: '0.5rem 0.75rem',
               background: 'var(--background)',
@@ -196,22 +220,75 @@ export default function GstReportTab() {
             <option value="all">All Time</option>
             <option value="this_month">This Month</option>
             <option value="last_month">Last Month</option>
+            <option value="monthly">Select Month &amp; Year</option>
+            <option value="yearly">Yearly</option>
+            <option value="fy">Financial Year (Apr–Mar)</option>
             <option value="custom">Custom Range</option>
           </select>
+
+          {filterPeriod === 'monthly' && (
+            <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+              <select
+                value={selectedMonth}
+                onChange={(e) => { setSelectedMonth(Number(e.target.value)); setPage(1); }}
+                style={{ padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--text-primary)', fontSize: '0.82rem' }}
+              >
+                {['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].map((m, i) => (
+                  <option key={m} value={i + 1}>{m}</option>
+                ))}
+              </select>
+              <select
+                value={selectedYear}
+                onChange={(e) => { setSelectedYear(Number(e.target.value)); setPage(1); }}
+                style={{ padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--text-primary)', fontSize: '0.82rem' }}
+              >
+                {(report?.availableYears?.length ? report.availableYears : [nowInit.getFullYear(), nowInit.getFullYear() - 1]).map((y) => (
+                  <option key={y} value={y}>{y}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {filterPeriod === 'yearly' && (
+            <select
+              value={selectedYear}
+              onChange={(e) => { setSelectedYear(Number(e.target.value)); setPage(1); }}
+              style={{ padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--text-primary)', fontSize: '0.82rem' }}
+            >
+              {(report?.availableYears?.length ? report.availableYears : [nowInit.getFullYear(), nowInit.getFullYear() - 1]).map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          )}
+
+          {filterPeriod === 'fy' && (
+            <select
+              value={selectedFy}
+              onChange={(e) => { setSelectedFy(e.target.value); setPage(1); }}
+              style={{ padding: '0.45rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--text-primary)', fontSize: '0.82rem' }}
+            >
+              {Array.from(new Set([
+                selectedFy,
+                ...(report?.availableYears || [nowInit.getFullYear()]).flatMap((y) => [`${y}-${String(y + 1).slice(-2)}`, `${y - 1}-${String(y).slice(-2)}`])
+              ])).sort().reverse().map((fy) => (
+                <option key={fy} value={fy}>FY {fy}</option>
+              ))}
+            </select>
+          )}
 
           {filterPeriod === 'custom' && (
             <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
               <input 
                 type="date" 
                 value={startDate} 
-                onChange={(e) => setStartDate(e.target.value)}
+                onChange={(e) => { setStartDate(e.target.value); setPage(1); }}
                 style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--background)', color: '#fff', fontSize: '0.8rem' }} 
               />
               <span>to</span>
               <input 
                 type="date" 
                 value={endDate} 
-                onChange={(e) => setEndDate(e.target.value)}
+                onChange={(e) => { setEndDate(e.target.value); setPage(1); }}
                 style={{ padding: '0.4rem', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--background)', color: '#fff', fontSize: '0.8rem' }} 
               />
             </div>
@@ -276,7 +353,7 @@ export default function GstReportTab() {
       {/* Sub-tabs Navigation */}
       <div style={{ display: 'flex', gap: '0.5rem', borderBottom: '1px solid var(--border)', paddingBottom: '0.5rem', flexWrap: 'wrap' }}>
         {[
-          { id: 'overview', label: `📋 All Transactions (${report?.allTransactions?.length || 0})` },
+          { id: 'overview', label: `📋 All Transactions (${report?.pagination?.totalItems ?? report?.allTransactions?.length ?? 0})` },
           { id: 'creditNotes', label: `↩️ Credit Notes / Refunds (${report?.creditNotes?.length || 0})` },
           { id: 'b2b', label: `🏢 GSTR-1 B2B (${report?.b2bInvoices?.length || 0})` },
           { id: 'b2c', label: `🛍️ GSTR-1 B2C State Aggregate (${report?.b2cSummary?.length || 0})` },
@@ -305,9 +382,21 @@ export default function GstReportTab() {
       {/* Sub-tab 1: Overview (All Transactions with Refund Action) */}
       {activeSubTab === 'overview' && (
         <div className="glass-card" style={{ padding: '1.5rem', overflowX: 'auto' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-            <h3 style={{ margin: 0 }}>All Transactions & Invoices ({report?.allTransactions?.length || 0})</h3>
-            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-muted)' }}>Click "↩ Refund" to reverse GST & issue an official Credit Note</p>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div>
+              <h3 style={{ margin: 0 }}>All Transactions & Invoices ({report?.pagination?.totalItems ?? report?.allTransactions?.length ?? 0})</h3>
+              <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>Click "↩ Refund" to reverse GST & issue an official Credit Note</p>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <label style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Per page:</label>
+              <select
+                value={limit}
+                onChange={(e) => { setLimit(Number(e.target.value)); setPage(1); }}
+                style={{ padding: '0.3rem 0.55rem', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--text-primary)', fontSize: '0.82rem' }}
+              >
+                {[10, 20, 50, 100].map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </div>
           </div>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.85rem' }}>
             <thead>
@@ -390,6 +479,31 @@ export default function GstReportTab() {
               )}
             </tbody>
           </table>
+          {report?.pagination && report.pagination.totalItems > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
+              <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Showing {((report.pagination.currentPage - 1) * report.pagination.itemsPerPage) + 1}–{Math.min(report.pagination.totalItems, report.pagination.currentPage * report.pagination.itemsPerPage)} of {report.pagination.totalItems} · Page {report.pagination.currentPage} of {report.pagination.totalPages}
+              </span>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasPrevPage}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  ‹ Previous
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasNextPage}
+                  onClick={() => setPage((p) => p + 1)}
+                >
+                  Next ›
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -470,6 +584,31 @@ export default function GstReportTab() {
               )}
             </tbody>
           </table>
+          {report?.pagination && report.pagination.totalItems > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
+              <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Showing {((report.pagination.currentPage - 1) * report.pagination.itemsPerPage) + 1}–{Math.min(report.pagination.totalItems, report.pagination.currentPage * report.pagination.itemsPerPage)} of {report.pagination.totalItems} · Page {report.pagination.currentPage} of {report.pagination.totalPages}
+              </span>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasPrevPage}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  ‹ Previous
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasNextPage}
+                  onClick={() => setPage((p) => p + 1)}
+                >
+                  Next ›
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -519,6 +658,31 @@ export default function GstReportTab() {
               )}
             </tbody>
           </table>
+          {report?.pagination && report.pagination.totalItems > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
+              <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Showing {((report.pagination.currentPage - 1) * report.pagination.itemsPerPage) + 1}–{Math.min(report.pagination.totalItems, report.pagination.currentPage * report.pagination.itemsPerPage)} of {report.pagination.totalItems} · Page {report.pagination.currentPage} of {report.pagination.totalPages}
+              </span>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasPrevPage}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  ‹ Previous
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasNextPage}
+                  onClick={() => setPage((p) => p + 1)}
+                >
+                  Next ›
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -566,6 +730,31 @@ export default function GstReportTab() {
               )}
             </tbody>
           </table>
+          {report?.pagination && report.pagination.totalItems > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
+              <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Showing {((report.pagination.currentPage - 1) * report.pagination.itemsPerPage) + 1}–{Math.min(report.pagination.totalItems, report.pagination.currentPage * report.pagination.itemsPerPage)} of {report.pagination.totalItems} · Page {report.pagination.currentPage} of {report.pagination.totalPages}
+              </span>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasPrevPage}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  ‹ Previous
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasNextPage}
+                  onClick={() => setPage((p) => p + 1)}
+                >
+                  Next ›
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -604,6 +793,31 @@ export default function GstReportTab() {
               ))}
             </tbody>
           </table>
+          {report?.pagination && report.pagination.totalItems > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
+              <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Showing {((report.pagination.currentPage - 1) * report.pagination.itemsPerPage) + 1}–{Math.min(report.pagination.totalItems, report.pagination.currentPage * report.pagination.itemsPerPage)} of {report.pagination.totalItems} · Page {report.pagination.currentPage} of {report.pagination.totalPages}
+              </span>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasPrevPage}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  ‹ Previous
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!report.pagination.hasNextPage}
+                  onClick={() => setPage((p) => p + 1)}
+                >
+                  Next ›
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

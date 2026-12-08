@@ -15,8 +15,9 @@ export const getComments = async (req, res) => {
     // Verify enrollment for protected content
     const userId = req.user.id;
     const user = await User.findById(userId);
+    const isAdmin = isUserAdmin(user);
     const isEnrolled = user.enrolledCourses?.some(
-      c => c.courseId?.toString() === courseId || c.courseId === courseId
+      c => (c.courseId?._id || c.courseId)?.toString() === courseId.toString()
     );
 
     // Check if course is free
@@ -25,9 +26,9 @@ export const getComments = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Course not found' });
     }
 
-    // Allow access if free or enrolled
+    // Allow access if free, enrolled, or admin
     const isFree = course.price === 0 || course.isFree;
-    if (!isFree && !isEnrolled) {
+    if (!isFree && !isEnrolled && !isAdmin) {
       return res.status(403).json({ success: false, message: 'Access denied' });
     }
 
@@ -95,14 +96,15 @@ export const createComment = async (req, res) => {
 
     // Verify enrollment
     const user = await User.findById(userId);
+    const isAdmin = isUserAdmin(user);
     const isEnrolled = user.enrolledCourses?.some(
-      c => c.courseId?.toString() === courseId || c.courseId === courseId
+      c => (c.courseId?._id || c.courseId)?.toString() === courseId.toString()
     );
 
     const course = await Course.findById(courseId);
     const isFree = course?.price === 0 || course?.isFree;
 
-    if (!isFree && !isEnrolled) {
+    if (!isFree && !isEnrolled && !isAdmin) {
       return res.status(403).json({ success: false, message: 'Access denied' });
     }
 

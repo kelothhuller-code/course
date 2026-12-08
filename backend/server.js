@@ -186,10 +186,11 @@ app.use((req, res, next) => {
 });
 
 // Private Storage Architecture:
-// 1. Reroute legacy material URL requests to the authenticated streaming controller
+// 1. Reroute legacy material URL requests to the authenticated streaming controller (preserving query params like token & inline)
 app.get(['/uploads/materials/:filename', '/api/uploads/materials/:filename'], (req, res) => {
-  const inlineQuery = req.query.inline ? `?inline=${req.query.inline}` : '';
-  res.redirect(307, `/api/upload/material/download/${encodeURIComponent(req.params.filename)}${inlineQuery}`);
+  const qIdx = req.url.indexOf('?');
+  const qs = qIdx !== -1 ? req.url.slice(qIdx) : '';
+  res.redirect(307, `/api/upload/material/download/${encodeURIComponent(req.params.filename)}${qs}`);
 });
 
 // 2. Block direct static access to software packages (must use /api/software/:id/download)

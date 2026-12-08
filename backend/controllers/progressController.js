@@ -2,7 +2,16 @@ import Progress from '../models/Progress.js';
 import Course from '../models/Course.js';
 import User from '../models/User.js';
 import Certificate from '../models/Certificate.js';
+import { isUserAdmin } from '../middleware/auth.js';
 import { createCertificateForUser, courseFacts } from './certificateController.js';
+
+const hasCourseAccess = (user, course, courseId) => {
+  if (isUserAdmin(user)) return true;
+  if (course && (course.isFree || course.price === 0)) return true;
+  return Boolean(user?.enrolledCourses?.some(
+    (c) => (c.courseId?._id || c.courseId)?.toString() === courseId.toString()
+  ));
+};
 
 // Helper function to find a lesson by ID in course content
 const findLessonById = (course, lessonId) => {
@@ -61,13 +70,13 @@ export const getCourseProgress = async (req, res) => {
     const { courseId } = req.params;
     const userId = req.user.id;
 
-    // Verify enrollment
+    // Verify enrollment (or admin / free course)
     const user = await User.findById(userId);
-    const isEnrolled = user.enrolledCourses?.some(
-      c => c.courseId?.toString() === courseId || c.courseId === courseId
-    );
-
-    if (!isEnrolled) {
+    const course = await Course.findById(courseId);
+    if (!user || !course) {
+      return res.status(404).json({ success: false, message: 'Course or user not found' });
+    }
+    if (!hasCourseAccess(user, course, courseId)) {
       return res.status(403).json({ success: false, message: 'Not enrolled in this course' });
     }
 
@@ -77,9 +86,6 @@ export const getCourseProgress = async (req, res) => {
       progress = new Progress({ userId, courseId });
       await progress.save();
     }
-
-    // Get course to calculate total lessons
-    const course = await Course.findById(courseId);
 
     const totalLessons = getTotalLessons(course);
 
@@ -147,19 +153,14 @@ export const updateVideoProgress = async (req, res) => {
       completed
     } = req.body;
 
-    // Validate enrollment
+    // Validate enrollment (or admin / free course)
     const user = await User.findById(userId);
-    const isEnrolled = user.enrolledCourses?.some(
-      c => c.courseId?.toString() === courseId || c.courseId === courseId
-    );
-
-    if (!isEnrolled) {
-      return res.status(403).json({ success: false, message: 'Not enrolled in this course' });
-    }
-
     const course = await Course.findById(courseId);
     if (!course) {
       return res.status(404).json({ success: false, message: 'Course not found' });
+    }
+    if (!hasCourseAccess(user, course, courseId)) {
+      return res.status(403).json({ success: false, message: 'Not enrolled in this course' });
     }
 
     let progress = await Progress.findOne({ userId, courseId });
@@ -292,11 +293,8 @@ export const trackMaterialOpen = async (req, res) => {
     const userId = req.user.id;
 
     const user = await User.findById(userId);
-    const isEnrolled = user.enrolledCourses?.some(
-      c => c.courseId?.toString() === courseId || c.courseId === courseId
-    );
-
-    if (!isEnrolled) {
+    const course = await Course.findById(courseId);
+    if (!hasCourseAccess(user, course, courseId)) {
       return res.status(403).json({ success: false, message: 'Not enrolled in this course' });
     }
 

@@ -53,11 +53,18 @@ function PasswordInput({ id, value, onChange, onBlur, autoComplete, placeholder,
   );
 }
 
+const REASON_MESSAGES = {
+  material_login: 'Please sign in to access and download your course materials.',
+  auth_required: 'Please sign in to access your purchased course.',
+  session_expired: 'Your session expired or you signed in on another device. Please sign in again to continue.',
+};
+
 export default function AuthPage({ user, onLogout, onLoginSuccess }) {
   const navigate = useNavigate();
   const location = useLocation();
   const params = new URLSearchParams(location.search);
-  const redirectTarget = safeRedirect(params.get('next') || params.get('redirect'));
+  const redirectTarget = safeRedirect(params.get('next') || params.get('redirect') || location.state?.from);
+  const initialReason = REASON_MESSAGES[params.get('reason')] || '';
 
   // mode: login | signup | forgot | reset
   const [mode, setMode] = useState(() => (params.get('signup') === 'true' || params.get('mode') === 'signup' ? 'signup' : 'login'));
@@ -65,7 +72,7 @@ export default function AuthPage({ user, onLogout, onLoginSuccess }) {
   const [touched, setTouched] = useState({});
   const [errors, setErrors] = useState({});
   const [formError, setFormError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState(initialReason);
   const [loading, setLoading] = useState(false);
   const firstRef = useRef(null);
   const headingRef = useRef(null);

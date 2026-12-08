@@ -20,7 +20,7 @@ export const getOrInitGstConfig = async () => {
       gstRate: 18,
       isInclusive: true
     });
-  } else if (config.gstin === '33AAAAA0000A1Z5' || !config.gstin || config.legalName.includes('WIDETECHNOS ACADEMY PRIVATE LIMITED') || config.registeredAddress.startsWith('8/7/a, Thettamala,')) {
+  } else if (config.gstin === '33AAAAA0000A1Z5' || !config.gstin || String(config.legalName || '').includes('WIDETECHNOS ACADEMY PRIVATE LIMITED') || String(config.registeredAddress || '').startsWith('8/7/a, Thettamala,')) {
     config.legalName = 'WIDE VENTURES';
     config.tradeName = 'WIDE VENTURES (WIDE TECH / BROFFY)';
     config.gstin = '32FBEPK9712B1Z0';
@@ -78,6 +78,89 @@ router.put('/config', protect, admin, async (req, res) => {
   }
 });
 
+const parseDateInput = (value, endOfDay = false) => {
+  if (!value || typeof value !== 'string') return null;
+  const m = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    const [, y, mo, d] = m.map(Number);
+    return endOfDay
+      ? new Date(y, mo - 1, d, 23, 59, 59, 999)
+      : new Date(y, mo - 1, d, 0, 0, 0, 0);
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return null;
+  if (endOfDay) parsed.setHours(23, 59, 59, 999);
+  else parsed.setHours(0, 0, 0, 0);
+  return parsed;
+};
+
+/**
+ * Shared filter builder for GST bills, report, CSV export and GSTR-1 JSON export.
+ * Supports: startDate/endDate, month+year, year-only, Indian FY (e.g. "2026-27"), status, search, isB2B.
+ */
+export const buildGstFilterQuery = (params = {}) => {
+  const query = { status: { $in: ['success', 'refunded'] } };
+
+  if (typeof params.status === 'string' && ['success', 'refunded'].includes(params.status)) {
+    query.status = params.status;
+  }
+
+  if (params.isB2B === 'true') {
+    query['billingDetails.isB2B'] = true;
+  } else if (params.isB2B === 'false') {
+    query['billingDetails.isB2B'] = { $ne: true };
+  }
+
+  const startParsed = parseDateInput(params.startDate, false);
+  const endParsed = parseDateInput(params.endDate, true);
+
+  if (startParsed || endParsed) {
+    query.createdAt = {};
+    if (startParsed) query.createdAt.$gte = startParsed;
+    if (endParsed) query.createdAt.$lte = endParsed;
+  } else if (typeof params.fy === 'string' && /^\d{4}-\d{2}$/.test(params.fy.trim())) {
+    const startYear = parseInt(params.fy.trim().slice(0, 4), 10);
+    query.createdAt = {
+      $gte: new Date(startYear, 3, 1, 0, 0, 0, 0),
+      $lte: new Date(startYear + 1, 2, 31, 23, 59, 59, 999),
+    };
+  } else if (params.month && params.year) {
+    const m = parseInt(params.month, 10) - 1;
+    const y = parseInt(params.year, 10);
+    if (Number.isFinite(m) && Number.isFinite(y) && m >= 0 && m <= 11) {
+      query.createdAt = {
+        $gte: new Date(y, m, 1, 0, 0, 0, 0),
+        $lte: new Date(y, m + 1, 0, 23, 59, 59, 999),
+      };
+    }
+  } else if (params.year) {
+    const y = parseInt(params.year, 10);
+    if (Number.isFinite(y) && y >= 2000 && y <= 2100) {
+      query.createdAt = {
+        $gte: new Date(y, 0, 1, 0, 0, 0, 0),
+        $lte: new Date(y, 11, 31, 23, 59, 59, 999),
+      };
+    }
+  }
+
+  const search = params.search;
+  if (search && typeof search === 'string') {
+    const safeSearch = search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (safeSearch) {
+      query.$or = [
+        { txnid: { $regex: safeSearch, $options: 'i' } },
+        { invoiceNo: { $regex: safeSearch, $options: 'i' } },
+        { creditNoteNo: { $regex: safeSearch, $options: 'i' } },
+        { 'billingDetails.buyerName': { $regex: safeSearch, $options: 'i' } },
+        { 'billingDetails.buyerEmail': { $regex: safeSearch, $options: 'i' } },
+        { 'billingDetails.buyerGstin': { $regex: safeSearch, $options: 'i' } },
+      ];
+    }
+  }
+
+  return query;
+};
+
 // @desc    Get paginated GST bills and tax invoices with search and filters
 // @route   GET /api/admin/gst/bills
 // @access  Private/Admin
@@ -87,47 +170,7 @@ router.get('/bills', protect, admin, async (req, res) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
     const skip = (page - 1) * limit;
 
-    let query = { status: { $in: ['success', 'refunded'] } };
-
-    if (req.query.status && req.query.status !== 'all') {
-      query.status = req.query.status;
-    }
-
-    if (req.query.isB2B === 'true') {
-      query['billingDetails.isB2B'] = true;
-    } else if (req.query.isB2B === 'false') {
-      query['billingDetails.isB2B'] = { $ne: true };
-    }
-
-    const { startDate, endDate, month, year, search } = req.query;
-
-    if (startDate && endDate) {
-      query.createdAt = {
-        $gte: new Date(startDate),
-        $lte: new Date(new Date(endDate).setHours(23, 59, 59, 999))
-      };
-    } else if (month && year) {
-      const m = parseInt(month) - 1;
-      const y = parseInt(year);
-      query.createdAt = {
-        $gte: new Date(y, m, 1),
-        $lte: new Date(y, m + 1, 0, 23, 59, 59, 999)
-      };
-    }
-
-    if (search && typeof search === 'string') {
-      const safeSearch = search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (safeSearch) {
-        query.$or = [
-          { txnid: { $regex: safeSearch, $options: 'i' } },
-          { invoiceNo: { $regex: safeSearch, $options: 'i' } },
-          { creditNoteNo: { $regex: safeSearch, $options: 'i' } },
-          { 'billingDetails.buyerName': { $regex: safeSearch, $options: 'i' } },
-          { 'billingDetails.buyerEmail': { $regex: safeSearch, $options: 'i' } },
-          { 'billingDetails.buyerGstin': { $regex: safeSearch, $options: 'i' } }
-        ];
-      }
-    }
+    const query = buildGstFilterQuery(req.query);
 
     const total = await Transaction.countDocuments(query);
     const bills = await Transaction.find(query)
@@ -159,41 +202,21 @@ router.get('/bills', protect, admin, async (req, res) => {
 // @access  Private/Admin
 router.get('/report', protect, admin, async (req, res) => {
   try {
-    const { startDate, endDate, month, year, search } = req.query;
     const gstConfig = await getOrInitGstConfig();
-
-    let query = { status: { $in: ['success', 'refunded'] } };
-
-    if (startDate && endDate) {
-      query.createdAt = {
-        $gte: new Date(startDate),
-        $lte: new Date(new Date(endDate).setHours(23, 59, 59, 999))
-      };
-    } else if (month && year) {
-      const m = parseInt(month) - 1;
-      const y = parseInt(year);
-      const start = new Date(y, m, 1);
-      const end = new Date(y, m + 1, 0, 23, 59, 59, 999);
-      query.createdAt = { $gte: start, $lte: end };
-    }
-
-    if (search && typeof search === 'string') {
-      const safeSearch = search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (safeSearch) {
-        query.$or = [
-          { txnid: { $regex: safeSearch, $options: 'i' } },
-          { invoiceNo: { $regex: safeSearch, $options: 'i' } },
-          { creditNoteNo: { $regex: safeSearch, $options: 'i' } },
-          { 'billingDetails.buyerName': { $regex: safeSearch, $options: 'i' } },
-          { 'billingDetails.buyerEmail': { $regex: safeSearch, $options: 'i' } },
-          { 'billingDetails.buyerGstin': { $regex: safeSearch, $options: 'i' } }
-        ];
-      }
-    }
+    const query = buildGstFilterQuery(req.query);
 
     const transactions = await Transaction.find(query)
       .populate('userId', 'name email')
       .sort({ createdAt: -1 });
+
+    // Distinct years across all GST transactions for yearly/monthly selector dropdowns
+    const yearBounds = await Transaction.aggregate([
+      { $match: { status: { $in: ['success', 'refunded'] } } },
+      { $group: { _id: { $year: '$createdAt' } } },
+      { $sort: { _id: -1 } }
+    ]);
+    const currentYear = new Date().getFullYear();
+    const availableYears = Array.from(new Set([currentYear, ...yearBounds.map((y) => y._id).filter(Boolean)])).sort((a, b) => b - a);
 
     let totalGrossSales = 0;
     let totalTaxableValue = 0;
@@ -377,6 +400,34 @@ router.get('/report', protect, admin, async (req, res) => {
 
     const successCount = transactions.filter(t => t.status === 'success').length;
 
+    const mappedTransactions = transactions.map(t => ({
+      id: t._id,
+      txnid: t.txnid,
+      invoiceNo: t.invoiceNo || t.txnid,
+      creditNoteNo: t.creditNoteNo || '',
+      status: t.status,
+      date: t.createdAt,
+      buyerName: t.billingDetails?.buyerName || t.userId?.name || 'Customer',
+      buyerGstin: t.billingDetails?.buyerGstin || 'N/A (B2C)',
+      buyerState: t.billingDetails?.buyerState || gstConfig.sellerState,
+      gross: t.amount,
+      base: t.gstDetails?.baseAmount || Math.round((t.amount / 1.18) * 100) / 100,
+      gst: t.gstDetails?.gstAmount || Math.round((t.amount - (t.amount / 1.18)) * 100) / 100,
+      cgst: t.gstDetails?.cgstAmount || 0,
+      sgst: t.gstDetails?.sgstAmount || 0,
+      igst: t.gstDetails?.igstAmount || 0,
+      refundDetails: t.refundDetails
+    }));
+
+    const totalItems = mappedTransactions.length;
+    const returnAll = req.query.all === 'true';
+    const page = returnAll ? 1 : Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = returnAll ? (totalItems || 20) : Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const totalPages = Math.max(1, Math.ceil(totalItems / limit));
+    const safePage = Math.min(page, totalPages);
+    const skip = (safePage - 1) * limit;
+    const pagedTransactions = returnAll ? mappedTransactions : mappedTransactions.slice(skip, skip + limit);
+
     res.json({
       sellerProfile: {
         legalName: gstConfig.legalName,
@@ -385,6 +436,7 @@ router.get('/report', protect, admin, async (req, res) => {
         sellerState: gstConfig.sellerState,
         hsnSacCode: gstConfig.hsnSacCode
       },
+      availableYears,
       summary: {
         // Gross Sales (Table 4 & 7)
         totalInvoices: successCount,
@@ -418,24 +470,15 @@ router.get('/report', protect, admin, async (req, res) => {
       b2cSummary: b2cSummaryList,
       creditNotes: creditNotesList,
       sacSummary: sacSummaryList,
-      allTransactions: transactions.map(t => ({
-        id: t._id,
-        txnid: t.txnid,
-        invoiceNo: t.invoiceNo || t.txnid,
-        creditNoteNo: t.creditNoteNo || '',
-        status: t.status,
-        date: t.createdAt,
-        buyerName: t.billingDetails?.buyerName || t.userId?.name || 'Customer',
-        buyerGstin: t.billingDetails?.buyerGstin || 'N/A (B2C)',
-        buyerState: t.billingDetails?.buyerState || gstConfig.sellerState,
-        gross: t.amount,
-        base: t.gstDetails?.baseAmount || Math.round((t.amount / 1.18) * 100) / 100,
-        gst: t.gstDetails?.gstAmount || Math.round((t.amount - (t.amount / 1.18)) * 100) / 100,
-        cgst: t.gstDetails?.cgstAmount || 0,
-        sgst: t.gstDetails?.sgstAmount || 0,
-        igst: t.gstDetails?.igstAmount || 0,
-        refundDetails: t.refundDetails
-      }))
+      allTransactions: pagedTransactions,
+      pagination: {
+        currentPage: safePage,
+        totalPages,
+        totalItems,
+        itemsPerPage: limit,
+        hasNextPage: safePage < totalPages,
+        hasPrevPage: safePage > 1
+      }
     });
   } catch (error) {
     console.error('GST Report generation error:', error);
@@ -448,16 +491,8 @@ router.get('/report', protect, admin, async (req, res) => {
 // @access  Private/Admin
 router.get('/report/export', protect, admin, async (req, res) => {
   try {
-    const { startDate, endDate } = req.query;
     const gstConfig = await getOrInitGstConfig();
-
-    let query = { status: { $in: ['success', 'refunded'] } };
-    if (startDate && endDate) {
-      query.createdAt = {
-        $gte: new Date(startDate),
-        $lte: new Date(new Date(endDate).setHours(23, 59, 59, 999))
-      };
-    }
+    const query = buildGstFilterQuery(req.query);
 
     const transactions = await Transaction.find(query).populate('userId', 'name email').sort({ createdAt: -1 });
 
@@ -516,16 +551,8 @@ router.get('/report/export', protect, admin, async (req, res) => {
 // @access  Private/Admin
 router.get('/report/export-json', protect, admin, async (req, res) => {
   try {
-    const { startDate, endDate } = req.query;
     const gstConfig = await getOrInitGstConfig();
-
-    let query = { status: { $in: ['success', 'refunded'] } };
-    if (startDate && endDate) {
-      query.createdAt = {
-        $gte: new Date(startDate),
-        $lte: new Date(new Date(endDate).setHours(23, 59, 59, 999))
-      };
-    }
+    const query = buildGstFilterQuery(req.query);
 
     const transactions = await Transaction.find(query).populate('userId', 'name email').sort({ createdAt: -1 });
 

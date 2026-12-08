@@ -2,20 +2,33 @@ import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
 import { getJwtSecret } from '../utils/jwtSecret.js';
 
+const cleanToken = (val) => {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return null;
+  return trimmed;
+};
+
 // Helper to extract JWT token from Authorization header, query, or httpOnly cookie
 export const extractToken = (req) => {
   if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-    return req.headers.authorization.split(' ')[1];
+    const t = cleanToken(req.headers.authorization.slice(6));
+    if (t) return t;
   }
   if (req.query && req.query.token) {
-    return req.query.token;
+    const t = cleanToken(req.query.token);
+    if (t) return t;
   }
   if (req.cookies && req.cookies.token) {
-    return req.cookies.token;
+    const t = cleanToken(req.cookies.token);
+    if (t) return t;
   }
   if (req.headers.cookie) {
     const match = req.headers.cookie.match(/(?:^|;\s*)token=([^;]+)/);
-    if (match) return decodeURIComponent(match[1]);
+    if (match) {
+      const t = cleanToken(decodeURIComponent(match[1]));
+      if (t) return t;
+    }
   }
   return null;
 };
@@ -54,17 +67,29 @@ export const protect = async (req, res, next) => {
   }
 };
 
-// Optional auth - doesn't require authentication but sets user if token exists
+// Optional auth - doesn't require authentication but sets user if token exists and is valid
 export const optionalAuth = async (req, res, next) => {
   const token = extractToken(req);
 
   if (token) {
     try {
       const decoded = jwt.verify(token, getJwtSecret());
-      req.user = await User.findById(decoded.id).select('-password');
+      const user = await User.findById(decoded.id).select('-password');
+      if (user) {
+        if (
+          !isUserAdmin(user) &&
+          typeof decoded.tokenVersion === 'number' &&
+          typeof user.tokenVersion === 'number' &&
+          decoded.tokenVersion < user.tokenVersion
+        ) {
+          req.authFailure = 'session_expired';
+        } else {
+          req.user = user;
+        }
+      }
     } catch (error) {
-      // Token is invalid, but we don't care for optional auth
-      console.log('Optional auth: Invalid token');
+      // Token is invalid, treat as unauthenticated
+      req.authFailure = 'invalid_token';
     }
   }
   next();

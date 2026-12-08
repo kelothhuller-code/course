@@ -13,6 +13,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
   const { id } = useParams();
   const [course, setCourse] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
   const [activeLanguage, setActiveLanguage] = useState('');
   const [activeChapter, setActiveChapter] = useState(null);
   const [activeLesson, setActiveLesson] = useState(null);
@@ -38,6 +39,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
     const fetchData = async () => {
       try {
         setLoading(true);
+        setLoadError(null);
         const courseData = await api.getCourseLearn(id);
         setCourse(courseData);
         
@@ -99,11 +101,19 @@ export default function CourseViewer({ user, onRefreshUser }) {
         
       } catch (err) {
         console.error('Error opening classroom:', err);
-        if (!user) {
-          navigate(`/sale/${id}`);
+        if (err.status === 401) {
+          localStorage.removeItem('token');
+          const isExpired = err.data?.code === 'SESSION_EXPIRED' || /another device|expired/i.test(err.message || '');
+          toast.info(isExpired ? 'Your session expired. Please sign in again to continue.' : 'Please sign in to access this course.');
+          navigate(`/auth?next=${encodeURIComponent(`/course/${id}`)}&reason=${isExpired ? 'session_expired' : 'auth_required'}`, { replace: true });
+        } else if (err.status === 403) {
+          toast.error('Please enroll in this course to access the lessons.');
+          navigate(`/sale/${id}`, { replace: true });
+        } else if (err.status === 404) {
+          toast.error('Course not found.');
+          navigate('/all-courses', { replace: true });
         } else {
-          toast.error('You do not have access to this course. Redirecting to dashboard...');
-          navigate('/dashboard');
+          setLoadError(err.message || 'Unable to load this course right now. Please try again.');
         }
       } finally {
         setLoading(false);
@@ -146,8 +156,9 @@ export default function CourseViewer({ user, onRefreshUser }) {
       const data = await api.getComments(id, activeLesson._id, 1);
       const allComments = data.comments || [];
       
-      const userCommentsList = allComments.filter(comment => 
-        comment.userId?._id === user.id
+      const currentUserId = (user._id || user.id || '').toString();
+      const userCommentsList = allComments.filter(comment =>
+        (comment.userId?._id || comment.userId || '').toString() === currentUserId
       );
       
       const userCommentIds = userCommentsList.map(c => c._id);
@@ -232,6 +243,12 @@ export default function CourseViewer({ user, onRefreshUser }) {
       }
     } catch (err) {
       console.error('Error toggling lesson completion:', err);
+      if (err.status === 401) {
+        localStorage.removeItem('token');
+        toast.info('Your session expired. Please sign in again to save your progress.');
+        navigate(`/auth?next=${encodeURIComponent(`/course/${id}`)}&reason=session_expired`);
+        return;
+      }
       toast.error('Failed to update lesson completion: ' + (err.message || 'Error'));
     }
   };
@@ -290,8 +307,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
         }
         setCourseProgress(progress);
         setProgressPercent(progress?.progress || 0);
-        setCompletedChapters(progress?.completedChapters || []);
-        
+
         if (onRefreshUser) onRefreshUser();
       } catch (err) {
         console.error('Error updating video progress:', err);
@@ -411,6 +427,28 @@ export default function CourseViewer({ user, onRefreshUser }) {
     );
   }
 
+  if (loadError) {
+    return (
+      <>
+        <NavHeader user={user} onLogout={handleLogout} />
+        <div className="container" style={{ padding: '3rem 1rem', maxWidth: '520px', textAlign: 'center' }}>
+          <div className="glass-card" style={{ padding: '2rem', borderRadius: '16px' }}>
+            <h2 style={{ marginBottom: '0.5rem' }}>Unable to open course</h2>
+            <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem' }}>{loadError}</p>
+            <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>
+                Try Again
+              </button>
+              <Link to="/dashboard/courses" className="btn btn-secondary">
+                Back to My Courses
+              </Link>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
   const currentLanguageContent = course?.content?.find(c => c.language === activeLanguage);
   const lessonsList = currentLanguageContent?.chapters || [];
 
@@ -466,14 +504,30 @@ export default function CourseViewer({ user, onRefreshUser }) {
     return list;
   })();
 
+  const getValidToken = () => {
+    const t = localStorage.getItem('token');
+    return t && t !== 'null' && t !== 'undefined' ? t : '';
+  };
+
+  const redirectToLoginForMaterial = (isExpired = false) => {
+    localStorage.removeItem('token');
+    toast.info(isExpired ? 'Your session expired. Please sign in again.' : 'Please sign in to access course materials.');
+    navigate(`/auth?next=${encodeURIComponent(`/course/${id}`)}&reason=${isExpired ? 'session_expired' : 'material_login'}`);
+  };
+
   // Construct secure material download or view URL with auth token for logged in students
   const getSecureMaterialUrl = (rawUrl, isInline = false) => {
     if (!rawUrl) return '';
-    const token = localStorage.getItem('token');
+    const token = getValidToken();
     const base = getMediaUrl(rawUrl);
     if (base.includes('/uploads/materials') || base.includes('/upload/material')) {
+      const params = new URLSearchParams();
+      if (token) params.set('token', token);
+      if (isInline) params.set('inline', 'true');
+      const qs = params.toString();
+      if (!qs) return base;
       const sep = base.includes('?') ? '&' : '?';
-      return `${base}${sep}token=${encodeURIComponent(token || '')}${isInline ? '&inline=true' : ''}`;
+      return `${base}${sep}${qs}`;
     }
     return base;
   };
@@ -488,19 +542,70 @@ export default function CourseViewer({ user, onRefreshUser }) {
     return '📁';
   };
 
-  const handleDownloadSecureMaterial = (rawUrl, title) => {
-    if (!user && !localStorage.getItem('token') && !course?.isFree) {
-      toast.info('Please log in to download course materials.');
+  const handleDownloadSecureMaterial = async (rawUrl, title) => {
+    const token = getValidToken();
+    if (!user && !token && !course?.isFree) {
+      redirectToLoginForMaterial(false);
       return;
     }
+
     const secureUrl = getSecureMaterialUrl(rawUrl, false);
-    const a = document.createElement('a');
-    a.href = secureUrl;
-    a.download = title || 'material';
-    a.target = '_blank';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    const isProtectedEndpoint = secureUrl.includes('/upload/material') || secureUrl.includes('/uploads/materials');
+
+    if (!isProtectedEndpoint) {
+      const a = document.createElement('a');
+      a.href = secureUrl;
+      a.download = title || 'material';
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
+    }
+
+    try {
+      const res = await fetch(secureUrl, {
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+
+      if (res.status === 401) {
+        const errData = await res.json().catch(() => ({}));
+        redirectToLoginForMaterial(errData?.code === 'SESSION_EXPIRED');
+        return;
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        toast.error(errData?.message || 'Unable to download this material.');
+        if (res.status === 403) navigate(`/sale/${id}`);
+        return;
+      }
+
+      const blob = await res.blob();
+      const disp = res.headers.get('Content-Disposition') || '';
+      const fnMatch = disp.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+      const downloadName = fnMatch ? decodeURIComponent(fnMatch[1]) : (title || 'material');
+      const blobUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = downloadName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000);
+    } catch (err) {
+      console.error('Material download error:', err);
+      toast.error('Download failed. Please check your connection and try again.');
+    }
+  };
+
+  const handleOpenMaterialTab = (e, rawUrl) => {
+    const token = getValidToken();
+    if (!user && !token && !course?.isFree) {
+      e.preventDefault();
+      redirectToLoginForMaterial(false);
+    }
   };
 
   // Helper to render a single comment with its replies
@@ -542,7 +647,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
                   Reply
                 </button>
               )}
-              {(comment.userId?._id === user?.id) && (
+              {((comment.userId?._id || comment.userId || '').toString() === (user?._id || user?.id || '').toString() && (user?._id || user?.id)) && (
                 <button 
                   onClick={() => handleDeleteComment(comment._id)}
                   style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#ef4444', fontSize: '0.8rem' }}
@@ -723,6 +828,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
                                   href={getSecureMaterialUrl(currentRes.link, true)}
                                   target="_blank"
                                   rel="noopener noreferrer"
+                                  onClick={(e) => handleOpenMaterialTab(e, currentRes.link)}
                                   className="btn btn-sm"
                                   style={{
                                     fontSize: '0.72rem',
@@ -858,6 +964,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
                                 href={getSecureMaterialUrl(currentRes.link, true)}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={(e) => handleOpenMaterialTab(e, currentRes.link)}
                                 className="btn btn-sm"
                                 style={{
                                   fontSize: '0.72rem',
@@ -1284,6 +1391,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
                                           href={getSecureMaterialUrl(bundle.fileUrl, true)}
                                           target="_blank"
                                           rel="noopener noreferrer"
+                                          onClick={(e) => handleOpenMaterialTab(e, bundle.fileUrl)}
                                           className="btn btn-secondary btn-sm"
                                           style={{ fontSize: '0.8rem', padding: '0.45rem 0.75rem', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
                                         >
@@ -1351,6 +1459,7 @@ export default function CourseViewer({ user, onRefreshUser }) {
                                       href={getSecureMaterialUrl(mat.link, true)}
                                       target="_blank"
                                       rel="noopener noreferrer"
+                                      onClick={(e) => handleOpenMaterialTab(e, mat.link)}
                                       className="btn btn-secondary btn-sm"
                                       style={{ fontSize: '0.8rem', padding: '0.4rem 0.85rem' }}
                                     >

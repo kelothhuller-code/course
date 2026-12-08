@@ -149,10 +149,7 @@ export const api = {
       const response = await fetch(
         `${BASE_URL}/courses/paginated?${queryParams}`,
         {
-          headers: {
-            'Authorization': `Bearer ${localStorage.getItem('token')}`,
-            'Content-Type': 'application/json',
-          },
+          headers: getHeaders(),
         }
       );
 

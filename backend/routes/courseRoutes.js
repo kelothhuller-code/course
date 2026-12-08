@@ -5,7 +5,7 @@ import Course from '../models/Course.js';
 import Event from '../models/Event.js';
 import TrialTutorial from '../models/TrialTutorial.js';
 import User from '../models/User.js';
-import { protect, admin, isUserAdmin, optionalAuth } from '../middleware/auth.js';
+import { protect, admin, isUserAdmin, optionalAuth, extractToken } from '../middleware/auth.js';
 import { getJwtSecret } from '../utils/jwtSecret.js';
 
 import { sanitizePublicCourse } from '../utils/publicCourse.js';
@@ -239,20 +239,25 @@ router.get('/:id', async (req, res) => {
 
     const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
 
-    // Check if requester is authenticated admin or enrolled student
+    // Check if requester is authenticated admin or enrolled student (supports header, cookie, or query token)
     let isAdmin = false;
     let isEnrolled = false;
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer')) {
+    const token = extractToken(req);
+    if (token) {
       try {
-        const token = authHeader.split(' ')[1];
         const decoded = jwt.verify(token, getJwtSecret());
         const user = await User.findById(decoded.id);
         if (user) {
-          isAdmin = isUserAdmin(user);
-          isEnrolled = user.enrolledCourses?.some(
-            c => (c.courseId?._id || c.courseId)?.toString() === course._id.toString()
-          );
+          const stale = !isUserAdmin(user)
+            && typeof decoded.tokenVersion === 'number'
+            && typeof user.tokenVersion === 'number'
+            && decoded.tokenVersion < user.tokenVersion;
+          if (!stale) {
+            isAdmin = isUserAdmin(user);
+            isEnrolled = user.enrolledCourses?.some(
+              c => (c.courseId?._id || c.courseId)?.toString() === course._id.toString()
+            );
+          }
         }
       } catch (err) {
         // Token invalid, treat as guest
@@ -343,17 +348,26 @@ router.get('/:id/learn', optionalAuth, async (req, res) => {
 
     // For paid courses:
     if (!req.user) {
-      return res.status(401).json({ message: 'Authentication required. Please sign in to access this course.' });
+      const isExpired = req.authFailure === 'session_expired';
+      return res.status(401).json({
+        code: isExpired ? 'SESSION_EXPIRED' : 'AUTH_REQUIRED',
+        message: isExpired
+          ? 'Session expired: You have been logged in on another device. Please sign in again.'
+          : 'Authentication required. Please sign in to access this course.'
+      });
     }
 
     const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(401).json({ code: 'AUTH_REQUIRED', message: 'Authentication required. Please sign in to access this course.' });
+    }
     const isEnrolled = user.enrolledCourses.some(
       (c) => (c.courseId?._id || c.courseId)?.toString() === course._id.toString()
     );
     const isAdmin = isUserAdmin(user);
 
     if (!isEnrolled && !isAdmin) {
-      return res.status(403).json({ message: 'You are not enrolled in this course' });
+      return res.status(403).json({ code: 'ENROLLMENT_REQUIRED', message: 'You are not enrolled in this course' });
     }
 
     res.json(course);

@@ -241,6 +241,23 @@ router.post('/material', protect, admin, upload.single('material'), (req, res) =
   }
 });
 
+const wantsHtmlNavigation = (req) => {
+  const accept = String(req.headers.accept || '');
+  const xhr = String(req.headers['x-requested-with'] || '');
+  return accept.includes('text/html') && xhr !== 'XMLHttpRequest' && !accept.startsWith('application/json');
+};
+
+const resolveFrontendBase = (req) => {
+  const configured = String(process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
+  const reqHost = String(req.get('host') || '');
+  const reqIsLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(reqHost);
+  const cfgIsLocal = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configured);
+  if (configured && (reqIsLocal || !cfgIsLocal)) {
+    return configured;
+  }
+  return '';
+};
+
 // @desc    Download or view protected course material / bundle (PDF, sheets, ZIP archives, notes, slides) (B2)
 // @route   GET /api/upload/material/download/:filename
 // @access  Public for free courses/previews, Private for paid enrollments
@@ -248,6 +265,62 @@ router.get('/material/download/:filename', optionalAuth, async (req, res) => {
   try {
     const filename = req.params.filename;
     const safeFilename = path.basename(filename);
+    const isHtml = wantsHtmlNavigation(req);
+    const frontendBase = resolveFrontendBase(req);
+
+    // Find course referencing this material filename (either in chapter materials or course-level resourceBundles)
+    const escapedFilename = safeFilename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const course = await Course.findOne({
+      $or: [
+        { 'content.chapters.materials.link': { $regex: escapedFilename, $options: 'i' } },
+        // Chapter-level files are stored in driveLink by the admin content editor. Without this
+        // clause a paid file referenced only there matched no course and was served to anyone.
+        { 'content.chapters.driveLink': { $regex: escapedFilename, $options: 'i' } },
+        { 'resourceBundles.fileUrl': { $regex: escapedFilename, $options: 'i' } }
+      ]
+    });
+
+    // Check access: Authorized .env Admin, Free Course, Free Preview Bundle, or Enrolled Student
+    const isAdmin = isUserAdmin(req.user);
+
+    if (!isAdmin && course) {
+      const isFree = course.isFree || course.price === 0;
+      const matchingBundle = course.resourceBundles?.find(b =>
+        b.fileUrl && b.fileUrl.toLowerCase().includes(safeFilename.toLowerCase())
+      );
+      const isFreePreview = Boolean(matchingBundle?.isFreePreview);
+
+      const isEnrolled = req.user && req.user.enrolledCourses?.some(
+        c => (c.courseId?._id || c.courseId)?.toString() === course._id.toString()
+      );
+
+      if (!isFree && !isFreePreview && !isEnrolled) {
+        if (!req.user) {
+          if (isHtml) {
+            const nextPath = `/course/${course._id}`;
+            const reason = req.authFailure === 'session_expired' ? 'session_expired' : 'material_login';
+            return res.redirect(302, `${frontendBase}/auth?next=${encodeURIComponent(nextPath)}&reason=${reason}`);
+          }
+          return res.status(401).json({
+            code: req.authFailure === 'session_expired' ? 'SESSION_EXPIRED' : 'AUTH_REQUIRED',
+            courseId: course._id,
+            message: req.authFailure === 'session_expired'
+              ? 'Your session has expired. Please sign in again to download this course material.'
+              : 'Please sign in or enroll to download this course material.'
+          });
+        }
+        if (isHtml) {
+          const slugOrId = course.salesPageConfig?.slug || course._id;
+          return res.redirect(302, `${frontendBase}/sale/${encodeURIComponent(slugOrId)}?access=enroll_required`);
+        }
+        return res.status(403).json({
+          code: 'ENROLLMENT_REQUIRED',
+          courseId: course._id,
+          message: 'Access denied: You must be enrolled in this course to view or download its study materials.'
+        });
+      }
+    }
+
     // Sanitize against directory traversal (e.g. ../../)
     let filePath = path.join(materialsDir, safeFilename);
     if (!fs.existsSync(filePath) && fs.existsSync(path.join(legacyMaterialsDir, safeFilename))) {
@@ -255,47 +328,10 @@ router.get('/material/download/:filename', optionalAuth, async (req, res) => {
     }
 
     if (!fs.existsSync(filePath)) {
-      return res.status(404).json({ message: 'Requested material file not found on server.' });
-    }
-
-    // Check access: Authorized .env Admin, Free Course, Free Preview Bundle, or Enrolled Student
-    const isAdmin = isUserAdmin(req.user);
-
-    if (!isAdmin) {
-      // Find course referencing this material filename (either in chapter materials or course-level resourceBundles)
-      const escapedFilename = safeFilename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const course = await Course.findOne({
-        $or: [
-          { 'content.chapters.materials.link': { $regex: escapedFilename, $options: 'i' } },
-          // Chapter-level files are stored in driveLink by the admin content editor. Without this
-          // clause a paid file referenced only there matched no course and was served to anyone.
-          { 'content.chapters.driveLink': { $regex: escapedFilename, $options: 'i' } },
-          { 'resourceBundles.fileUrl': { $regex: escapedFilename, $options: 'i' } }
-        ]
-      });
-
-      if (course) {
-        const isFree = course.isFree || course.price === 0;
-        const matchingBundle = course.resourceBundles?.find(b =>
-          b.fileUrl && b.fileUrl.toLowerCase().includes(safeFilename.toLowerCase())
-        );
-        const isFreePreview = Boolean(matchingBundle?.isFreePreview);
-
-        const isEnrolled = req.user && req.user.enrolledCourses?.some(
-          c => (c.courseId?._id || c.courseId)?.toString() === course._id.toString()
-        );
-
-        if (!isFree && !isFreePreview && !isEnrolled) {
-          if (!req.user) {
-            return res.status(401).json({
-              message: 'Please sign in or enroll to download this course material.'
-            });
-          }
-          return res.status(403).json({
-            message: 'Access denied: You must be enrolled in this course to view or download its study materials.'
-          });
-        }
+      if (isHtml) {
+        return res.status(404).send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Material not found</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}.card{max-width:420px;background:#1e293b;border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:28px;text-align:center}a{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:8px;background:#4f46e5;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div class="card"><h2>Course material not found</h2><p style="color:#94a3b8">This file may have been moved or removed. Open your course from the dashboard to view available materials.</p><a href="${frontendBase}/dashboard/courses">Go to My Courses</a></div></body></html>`);
       }
+      return res.status(404).json({ message: 'Requested material file not found on server.' });
     }
 
     const isInline = req.query.inline === 'true' || req.query.view === '1';
